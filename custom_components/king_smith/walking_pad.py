@@ -4,10 +4,18 @@ import logging
 import time
 
 from bleak.backends.device import BLEDevice
-
+from homeassistant.components import bluetooth
 from ph4_walkingpad.pad import Controller, WalkingPad, WalkingPadCurStatus
 
 STATUS_LOCK_ON_CMD_SECONDS = 5
+# After a failed connect, wait this many seconds before trying again, doubling
+# on each consecutive failure up to CONNECT_BACKOFF_MAX. Every polling entity
+# shares one command lock and one gate, so only one attempt is ever in flight.
+# A successful connect resets the backoff, and a connect is skipped entirely
+# while no scanner has seen the pad advertising, so recovery after the pad is
+# powered on stays fast.
+CONNECT_BACKOFF_START = 60.0
+CONNECT_BACKOFF_MAX = 600.0
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -15,14 +23,18 @@ _LOGGER = logging.getLogger(__name__)
 class WalkingPadApi:
     """Walkingpad device."""
 
-    def __init__(self, name: str, ble_device: BLEDevice) -> None:
+    def __init__(self, name: str, ble_device: BLEDevice, hass=None) -> None:
         """Create a new walking pad api instance."""
         self._name = name
         self._ble_device = ble_device
+        self._hass = hass
         self._ctrl = Controller()
         self._callbacks = []
+        self._cmd_lock = asyncio.Lock()
         self._status_lock = False
         self._last_cmd_time = time.time()
+        self._last_connect_attempt = 0.0
+        self._connect_backoff = CONNECT_BACKOFF_START
 
         self._connected = False
         self._moving = False
@@ -42,7 +54,7 @@ class WalkingPadApi:
 
     def _begin_cmd(self) -> asyncio.Lock:
         self._status_lock = True
-        return asyncio.Lock()
+        return self._cmd_lock
 
     async def _end_cmd(self):
         await asyncio.sleep(0.75)
@@ -132,11 +144,36 @@ class WalkingPadApi:
         return self._step_cadence
 
     async def connect(self) -> None:
-        """Connect the device."""
-        lock = self._begin_cmd()
-        async with lock:
-            await self._ctrl.run(self._ble_device)
+        """Connect the device.
+
+        Skips the attempt while a previous failure is still backing off or
+        while no scanner has the pad in its discovered devices; raises if the
+        attempt itself fails.
+        """
+        async with self._cmd_lock:
+            if time.time() - self._last_connect_attempt < self._connect_backoff:
+                return
+            if self._hass is not None and not bluetooth.async_address_present(
+                self._hass, self.mac, connectable=True
+            ):
+                _LOGGER.debug(
+                    "Walking Pad %s not advertising on any scanner; skipping connect",
+                    self.mac,
+                )
+                return
+            self._last_connect_attempt = time.time()
+            try:
+                await self._ctrl.run(self._ble_device)
+            except Exception:
+                # Keep the api usable: drop the command lock so future status
+                # callbacks are not swallowed, and back off before retrying.
+                self._status_lock = False
+                self._connect_backoff = min(
+                    self._connect_backoff * 2, CONNECT_BACKOFF_MAX
+                )
+                raise
             self._connected = True
+            self._connect_backoff = CONNECT_BACKOFF_START
             await self._end_cmd()
 
     async def disconnect(self) -> None:
